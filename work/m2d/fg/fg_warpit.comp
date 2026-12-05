@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#define HUD_PASS 0
+#define TRACE 1   // the pixel origin trace (DM_FG_ORIGIN, shots only): its own pipeline, it took the warp from 12 registers to 16 (own36)
+#include "fg_warpi.glsl"

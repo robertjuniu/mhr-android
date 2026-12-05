@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The motion each texel of the real frame is moved by (mvf[], read by the splat and the warp): its own vector when that explains the picture (the real frame here
+// against the one before where the vector says it was), else whichever explains it best of: no motion, the camera's motion seen on far geometry (gmv, for the
+// sky), and the vectors 16 texels around (the body next to the fur). The game draws some things without vectors (the companions' fur, effects, perhaps the
+// sky): moved by the vector under them (the background's), they left trails as the camera turned around the companions, and the calibration error came out
+// worse than no motion at all (2026-11-27, APK own18, 0.17 against 0.15)
+#include "fg_common.glsl"
+float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+float err(vec2 uv, vec2 d) {   // how badly d explains the texel, on three points 2 texels apart
+    vec2 px = 1.0 / vec2(p.crop.zw); float e = 0.0;
+    for (int k = 0; k < 3; k++) {
+        vec2 u = uv + vec2(k == 1 ? 2.0 : 0.0, k == 2 ? 2.0 : 0.0) * px, v = u - d;
+        if (any(lessThan(v, vec2(0.0))) || any(greaterThanEqual(v, vec2(1.0)))) return 1.0;
+        e += abs(lum(textureLod(cur, tex_of(u), 0.0).rgb) - lum(textureLod(prv, tex_of(v), 0.0).rgb));
+    }
+    return e / 3.0;
+}
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (!in_rs(q)) return;
+    vec2 uv = (vec2(q) + 0.5) / vec2(p.rs), best = mv_at(q);
+    // Only with DM_FG_MVFIX=1 (flags bit 9), and only where the game's vector is clearly wrong and another clearly better: the first version (APK own20, from
+    // 3% error, 25% better) replaced half the picture while the camera turned fast (motion blur and the TAA fail the test even for the right vector), and
+    // the hunter came out in pieces (2026-11-27, user-tests/20261127-192500/shots)
+    float eb = (p.flags & 512u) != 0u ? err(uv, best) : 0.0;
+    if (eb > 0.10) {
+        const int R = 16;
+        vec2 cand[6] = vec2[6](vec2(0.0), p.gmv, mv_at(clamp(q + ivec2(R, 0), ivec2(0), p.rs - 1)), mv_at(clamp(q - ivec2(R, 0), ivec2(0), p.rs - 1)),
+                               mv_at(clamp(q + ivec2(0, R), ivec2(0), p.rs - 1)), mv_at(clamp(q - ivec2(0, R), ivec2(0), p.rs - 1)));
+        float e0 = eb;
+        for (int i = 0; i < 6; i++) { float e = err(uv, cand[i]); if (e < eb && e < e0 * 0.4) { eb = e; best = cand[i]; } }   // much better only
+    }
+    mvf[ri(q)] = packHalf2x16(best);
+}

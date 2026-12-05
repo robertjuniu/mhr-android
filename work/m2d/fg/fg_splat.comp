@@ -1,0 +1,14 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Each texel of the real frame goes to where it will be at the predicted time (Mob-FGSR Reproject_E), the nearest one winning a texel: a pass of atomicMax on the
+// depth key (full precision, instead of Mob-FGSR's 11 bits packed with the offset), then a pass where the texels whose key won write their index
+#include "fg_common.glsl"
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (!in_rs(q)) return;
+    vec2 t = (vec2(q) + 0.5) / vec2(p.rs) + mvf_at(q) * p.delta;
+    if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, vec2(1.0)))) return;
+    uint ti = ri(rs_of(t)), k = key_of(near_at(q));
+    if ((p.flags & 16u) == 0u) atomicMax(rdep[ti], k);
+    else if (rdep[ti] == k) atomicMin(ridx[ti], uint(q.x) | uint(q.y) << 16); // stable tie, even across workgroups
+}

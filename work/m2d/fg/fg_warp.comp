@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The predicted picture (Mob-FGSR Warp_E): each output texel takes the motion of the real texel that landed on it, and reads the real picture where that texel
+// was, with a Catmull-Rom sample (9 bilinear taps; sharper than one bilinear tap, which would blur every predicted frame). Where nothing landed (what a moving
+// object uncovers), the motion of the farthest texel that landed nearby: the background. The HUD stays as it is
+#include "fg_common.glsl"
+vec4 catmull(vec2 t) {
+    vec2 ts = vec2(p.os), sp = t * ts, t1 = floor(sp - 0.5) + 0.5, f = sp - t1;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2, a = (t1 - 1.0) / ts, b = (t1 + w2 / w12) / ts, c = (t1 + 2.0) / ts;
+    vec4 r = textureLod(cur, vec2(a.x, a.y), 0.0) * w0.x * w0.y + textureLod(cur, vec2(b.x, a.y), 0.0) * w12.x * w0.y + textureLod(cur, vec2(c.x, a.y), 0.0) * w3.x * w0.y
+           + textureLod(cur, vec2(a.x, b.y), 0.0) * w0.x * w12.y + textureLod(cur, vec2(b.x, b.y), 0.0) * w12.x * w12.y + textureLod(cur, vec2(c.x, b.y), 0.0) * w3.x * w12.y
+           + textureLod(cur, vec2(a.x, c.y), 0.0) * w0.x * w3.y + textureLod(cur, vec2(b.x, c.y), 0.0) * w12.x * w3.y + textureLod(cur, vec2(c.x, c.y), 0.0) * w3.x * w3.y;
+    return clamp(r, 0.0, 1.0);
+}
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, p.os))) return;
+    vec4 here = texelFetch(fin, o, 0);   // (with the scene without the HUD: its HUD goes over the predicted scene as it is; else the HUD mask keeps it)
+    if (!in_crop(o) || (hudless() ? ui_at(o) : (hud[uint(o.y * p.os.x + o.x)] & 1u) != 0u)) { put(o, here); return; }
+    vec2 uv = uv_of(o);
+    ivec2 rq = rs_of(uv);
+    uint s = rfil[ri(rq)];
+    vec2 suv;   // where it was in the real frame
+    if (s != NONE) suv = uv - mvf_at(ivec2(s & 0x7fffu, (s >> 16) & 0x3fffu)) * p.delta;
+    else {
+        // Nothing landed here: background the predicted frame uncovers, which the real frame does not show. Taking the motion of the farthest texel that landed
+        // nearby (Mob-FGSR's way, APK own11-own13) read the real picture where that background would have come from, and with the camera following the hunter
+        // that place is the hunter himself: he ran into every gap at his edge in every predicted frame (the user's "rastro", 2026-11-27). Now the gap takes the
+        // farthest of a few places of the real picture: here, where the background was half a game frame ago (the camera case: the background beside him), and
+        // behind the nearest object along its motion (a monster moving away from the gap), judged by the real frame's depth there
+        float nn_near = -1.0, nn_far = 2.0; vec2 dfg = vec2(0.0), dbg = vec2(0.0);
+        for (int r = 1; r <= 32; r *= 2) for (int k = 0; k < 9; k++) {
+            if (k == 4) continue;
+            ivec2 n = rq + ivec2(k / 3 - 1, k % 3 - 1) * r;
+            if (!in_rs(n)) continue;
+            uint ns = rfil[ri(n)];
+            if (ns == NONE) continue;
+            ivec2 sq = ivec2(ns & 0x7fffu, (ns >> 16) & 0x3fffu); float nn = near_at(sq);
+            if (nn > nn_near) { nn_near = nn; dfg = mvf_at(sq); }
+            if (nn < nn_far) { nn_far = nn; dbg = mvf_at(sq); }
+        }
+        vec2 cand[4] = vec2[4](uv, uv - dbg * p.delta, uv - dfg * (2.0 * p.delta), uv - dfg * (4.0 * p.delta));
+        suv = uv; float best = near_at(rs_of(uv));
+        if ((p.flags & 32u) != 0u) suv = cand[1];   // DM_FG_HOLE=0 (fg.h): the old way, for comparison
+        else for (int i = 1; i < 4; i++) {
+            vec2 c = cand[i];
+            if (any(lessThan(c, vec2(0.0))) || any(greaterThanEqual(c, vec2(1.0)))) continue;
+            float n = near_at(rs_of(c));
+            if (n < best * 0.98 - 1e-6) { best = n; suv = c; }   // clearly farther: the background
+        }
+    }
+    ivec2 so = ivec2(floor(suv * vec2(p.crop.zw))) + p.crop.xy;
+    if (in_crop(so) && (hudless() ? ui_at(so) : (hud[uint(so.y * p.os.x + so.x)] & 1u) != 0u)) { put(o, here); return; }   // never drag the HUD into the scene
+    put(o, vec4(catmull(tex_of(suv)).rgb, here.a));
+}

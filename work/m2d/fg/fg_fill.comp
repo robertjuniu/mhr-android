@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The cracks the splat leaves in a moving object (Mob-FGSR Fill): a texel takes the nearest neighbour that landed nearer than itself, unless texels like it
+// (not nearer) make a 2x2 square with it: then it keeps its own (or stays empty, a disocclusion the warp fills with what was behind)
+#include "fg_common.glsl"
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (!in_rs(q)) return;
+    uint ci = ri(q); float cn = near_of(rdep[ci]);
+    float best = -1.0; uint sel = NONE, mask = 1u << 4;
+    for (int k = 0; k < 9; k++) {   // (Mob-FGSR's order: offset (k / 3 - 1, k % 3 - 1))
+        if (k == 4) continue;
+        ivec2 n = q + ivec2(k / 3 - 1, k % 3 - 1);
+        if (!in_rs(n)) continue;
+        uint ni = ri(n), nx = ridx[ni]; float nn = near_of(rdep[ni]);
+        if (nx != NONE && nn > cn + max(cn * 0.02, 1e-6)) { if (nn > best) { best = nn; sel = nx; } }
+        else mask |= 1u << k;
+    }
+    const uint sq[4] = uint[4](0x1bu, 0x36u, 0xd8u, 0x1b0u);   // the 2x2 squares around the centre: {0,1,3,4} {1,2,4,5} {3,4,6,7} {4,5,7,8}
+    bool keep = (mask & sq[0]) == sq[0] || (mask & sq[1]) == sq[1] || (mask & sq[2]) == sq[2] || (mask & sq[3]) == sq[3];
+    uint out_s = keep ? ridx[ci] : sel;
+    if (out_s != NONE) {
+        ivec2 q1 = ivec2(out_s & 0x7fffu, (out_s >> 16) & 0x3fffu);
+        float ez = near_at(q1) * 1.03 + 1e-5;
+        bool ed = near_at(ivec2(max(q1.x - 1, 0), q1.y)) > ez || near_at(ivec2(min(q1.x + 1, p.rs.x - 1), q1.y)) > ez
+               || near_at(ivec2(q1.x, max(q1.y - 1, 0))) > ez || near_at(ivec2(q1.x, min(q1.y + 1, p.rs.y - 1))) > ez;
+        out_s |= (keep ? FIL_DIRECT : 0u) | (ed ? FIL_EDGE : 0u);
+    }
+    rfil[ci] = out_s;
+}

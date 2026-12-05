@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// What the game's motion vectors mean: on a 128x72 grid of the picture, where the picture changed from the last real frame and the vector is over 1.5 texels,
+// the luminance error of reading the last frame where each of 8 candidates says the texel was (signs of x and y, scale 1 or 0.5 for NDC units), and with no
+// motion. The CPU sums them over frames and takes the candidate that explains the motion (fg.h fg_calibrate)
+#include "fg_common.glsl"
+float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+// The sums go through the subgroup first, one atomic a counter per subgroup: every texel adding to the same 15 counters took 0.35-0.43 ms a real frame with the
+// camera moving (own31-own34), 11 atomics a texel on one cache line. Every invocation reaches each add (no return before), as subgroupAdd asks
+void add(uint i, uint v) { uint s = subgroupAdd(v); if (subgroupElect() && s != 0u) atomicAdd(cal[i], s); }
+void main() {
+    vec2 uv = (vec2(gl_GlobalInvocationID.xy) + 0.5) / vec2(128.0, 72.0);
+    uint hud_n = 0u, hud_on = 0u;   // the share the HUD drew on (fg.h: menus and full-screen UI, fg_menu)
+    if (hudless()) { hud_n = 1u; ivec2 o = ivec2(floor(uv * vec2(p.crop.zw))) + p.crop.xy; hud_on = ui1(o) ? 1u : 0u; }
+    add(10u, hud_on); add(11u, hud_n);
+    vec2 m = raw_mv(rs_of(uv));
+    float nn = near_at(rs_of(uv)); vec2 dd = m * p.mvs;   // the camera's motion on far geometry (every real frame, read on the GPU by fg_mask / fg_warpi with zero lag)
+    bool far = nn > 0.0 && nn < 0.004 && dot(p.mvs, p.mvs) > 0.0;
+    add(12u, far ? uint(int(dd.x * 65536.0)) : 0u); add(13u, far ? uint(int(dd.y * 65536.0)) : 0u); add(14u, far ? 1u : 0u);   // (two's complement: the sum stays signed)
+    if ((p.flags & 4194304u) != 0u) return;   // HUD share + camera gmv only (every real frame between full calibrations)
+    vec2 px = m * vec2(p.crop.zw);
+    bool use = dot(px, px) >= 2.25;
+    float c = 0.0, z = 0.0;
+    if (use) { c = lum(textureLod(cur, tex_of(uv), 0.0).rgb); z = abs(c - lum(textureLod(prv, tex_of(uv), 0.0).rgb)); use = z >= 2.0 / 255.0; }
+    add(9u, use ? 1u : 0u); add(8u, use ? uint(z * 4096.0) : 0u);
+    for (int k = 0; k < 8; k++) {
+        uint e = 0u;
+        if (use) {
+            vec2 s = vec2((k & 1) != 0 ? -1.0 : 1.0, (k & 2) != 0 ? -1.0 : 1.0) * ((k & 4) != 0 ? 0.5 : 1.0), pu = uv - m * s;
+            float r = 1.0;
+            if (all(greaterThanEqual(pu, vec2(0.0))) && all(lessThan(pu, vec2(1.0)))) r = abs(c - lum(textureLod(prv, tex_of(pu), 0.0).rgb));
+            e = uint(r * 4096.0);
+        }
+        add(uint(k), e);
+    }
+}

@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_ARB_gpu_shader_int64 : require
+// Gap background search paired with fg_splati1/fg_fill1: reads rpack[] directly (one 64-bit load per tap instead of ridx+rdep, letting fg_fill1 skip writing
+// ridx and rdep altogether). When a power-of-2 ray hits at r >= 4, 3 binary-search steps narrow the hit to the true gap boundary (DM_FG_GAPREF=0, flags bit 21:
+// pure power-of-2 as through own41) so stretch samples stay coherent across adjacent 2x2 blocks instead of jumping 32-64 texels.
+#include "fg_common.glsl"
+layout(std430, set = 0, binding = 16) readonly buffer RPack { uint64_t rpack[]; };
+float near_rp(uint64_t v) { uint hi = uint(v >> 32); return (hi >> 16) != p.epoch ? -1.0 : uintBitsToFloat((((hi & 0xffffu) << 8 | uint(v) >> 24) - 1u) << 6); }
+uint idx_rp(uint64_t v) { uint i22 = 0x3fffffu ^ ((uint(v) >> 2) & 0x3fffffu); return (i22 & 0x7ffu) | (i22 >> 11) << 16; }
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy) * 2, q = ivec2(-1);
+    uint gaps = 0u;
+    for (int i = 0; i < 4; i++) { ivec2 t = b + ivec2(i & 1, i >> 1); if (in_rs(t) && rfil[ri(t)] == NONE) { gaps |= 1u << i; if (q.x < 0) q = t; } }
+    if (gaps == 0u) return;
+    bool refine = (p.flags & 2097152u) == 0u;
+    float hz[8]; uint hx[8]; int hr[8]; float zb = 2.0, zn = -1.0;
+    for (int k = 0; k < 8; k++) {
+        ivec2 dir = ivec2(k < 4 ? (k & 1) * 2 - 1 : 0, k < 4 ? 0 : (k & 1) * 2 - 1);
+        if (k >= 2 && k < 4) dir = ivec2(k == 2 ? 1 : -1, k == 2 ? 1 : -1);
+        if (k >= 6) dir = ivec2(k == 6 ? 1 : -1, k == 6 ? -1 : 1);
+        hx[k] = NONE; hr[k] = 128; hz[k] = -1.0;
+        for (int r = 1; r <= 64; r *= 2) {
+            ivec2 n = q + dir * r;
+            if (!in_rs(n)) break;
+            uint64_t w = rpack[ri(n)];
+            float nz = near_rp(w);
+            if (nz >= 0.0) {
+                uint nx = idx_rp(w);
+                int hi = r;
+                zn = max(zn, nz);
+                if (refine && r >= 4) {
+                    int lo = r >> 1;
+                    for (int s = 0; s < 3 && hi - lo > 1; s++) {
+                        int mid = (lo + hi) >> 1;
+                        uint64_t mw = rpack[ri(q + dir * mid)];
+                        float mz = near_rp(mw);
+                        if (mz < 0.0) lo = mid;
+                        else if (mz <= nz * 1.15 + 1e-5) { hi = mid; nx = idx_rp(mw); nz = mz; }
+                        else { zn = max(zn, mz); lo = mid; }
+                    }
+                }
+                hx[k] = nx; hr[k] = hi; hz[k] = nz;
+                zb = min(zb, nz); zn = max(zn, nz);
+                break;
+            }
+        }
+    }
+    if (zn < 0.0) return;
+    float zt = zn > zb * 1.1 + 1e-5 ? 0.5 * (zb + zn) : 2.0;
+    uint qb = NONE; int rb = 256;
+    float zpick = min(zt, zb * 1.15 + 1e-5);
+    for (int k = 0; k < 8; k++) if (hx[k] != NONE && hz[k] <= zpick && hr[k] < rb) { rb = hr[k]; qb = hx[k]; }
+    for (int i = 0; i < 4; i++) if ((gaps & (1u << i)) != 0u) { uint ci = ri(b + ivec2(i & 1, i >> 1)); rdep[ci] = floatBitsToUint(zt); rfil[ci] = qb | GAP_BG; }
+}

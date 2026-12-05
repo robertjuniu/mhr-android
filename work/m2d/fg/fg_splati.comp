@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Interpolation (DM_FG=2): each texel of the next real frame goes to where it was at the frame in between (Mob-FGSR Reproject_I: a path of uniform
+// acceleration through its motion in this frame, d1, and in the one before, d0, read where it came from), the nearest winning; two passes, as fg_splat.comp
+#include "fg_common.glsl"
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (!in_rs(q)) return;
+    vec2 uv = (vec2(q) + 0.5) / vec2(p.rs), d1 = mvf_at(q);
+    ivec2 q0 = rs_of(uv - d1);
+    float n1 = near_at(q);
+    // Validate previous-frame depth before reading d0: if uv - d1 landed on background behind a moving body, use linear motion (DM_FG_D0CHECK=0, bit 18: off)
+    bool ok0 = d1 == mv_at(q) && ((p.flags & 262144u) != 0u || same_depth_t(n1, near0_at(q0), d1, uv));
+    vec2 d0 = ok0 ? mv0_at(q0) : d1;
+    float a = p.delta;
+    vec2 o0 = (-0.5 * a - 0.5 * a * a) * d1 + (-0.5 * a + 0.5 * a * a) * d0;
+    vec2 t = uv - (o0 + d1);
+    if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, vec2(1.0)))) return;
+    uint ti = ri(rs_of(t)), k = key_of(n1);
+    if ((p.flags & 16u) == 0u) { roff[ri(q)] = uvec2(packHalf2x16(o0), packHalf2x16(d1)); atomicMax(rdep[ti], k); }
+    else if (rdep[ti] == k) atomicMin(ridx[ti], uint(q.x) | uint(q.y) << 16); // stable tie, even across workgroups
+}

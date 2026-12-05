@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_ARB_gpu_shader_int64 : require
+// Fill pass paired with fg_splati1.comp: unpacks rpack[] (64-bit epoch|nearness|~index|edge) in one read per neighbour, runs the 3x3 Mob-FGSR crack fill,
+// and writes ONLY rfil[] (4 MB instead of 12 MB: FIL_DIRECT and FIL_EDGE packed in bits 30-31; fg_gap1 reads rpack directly).
+#include "fg_common.glsl"
+layout(std430, set = 0, binding = 16) readonly buffer RPack { uint64_t rpack[]; };
+// A word of fg_splati1.comp (epoch 16 | nearness 24 | ~index 22 | vfx 1 | edge 1): nearness (-1: another epoch's word, nothing landed), index + FIL_VFX + FIL_EDGE
+float near_rp(uint64_t v) { uint hi = uint(v >> 32); return (hi >> 16) != p.epoch ? -1.0 : uintBitsToFloat((((hi & 0xffffu) << 8 | uint(v) >> 24) - 1u) << 6); }
+uint idx_rp(uint64_t v) { uint lo = uint(v), i22 = 0x3fffffu ^ ((lo >> 2) & 0x3fffffu); return (i22 & 0x7ffu) | (i22 >> 11) << 16 | ((lo & 2u) != 0u ? FIL_VFX : 0u) | ((lo & 1u) != 0u ? FIL_EDGE : 0u); }
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (!in_rs(q)) return;
+    uint ci = ri(q);
+    uint64_t cw = rpack[ci];
+    float cn = near_rp(cw);
+    float best = -1.0; uint64_t sw = 0ul; uint mask = 1u << 4;
+    for (int k = 0; k < 9; k++) {
+        if (k == 4) continue;
+        ivec2 n = q + ivec2(k / 3 - 1, k % 3 - 1);
+        if (!in_rs(n)) continue;
+        uint64_t nw = rpack[ri(n)];
+        float nn = near_rp(nw);
+        if (nn >= 0.0 && nn > cn + max(cn * 0.02, 1e-6)) { if (nn > best) { best = nn; sw = nw; } }
+        else mask |= 1u << k;
+    }
+    const uint sq[4] = uint[4](0x1bu, 0x36u, 0xd8u, 0x1b0u);
+    bool keep = (mask & sq[0]) == sq[0] || (mask & sq[1]) == sq[1] || (mask & sq[2]) == sq[2] || (mask & sq[3]) == sq[3];
+    rfil[ci] = keep ? (cn < 0.0 ? NONE : idx_rp(cw) | FIL_DIRECT) : (best >= 0.0 ? idx_rp(sw) : NONE);
+}

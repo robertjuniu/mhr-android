@@ -1,0 +1,109 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The HUD, drawn over the scene: it stays where it is in the predicted frame (the motion vectors know only the scene, so it would move with it).
+// Two passes over the game's picture, hud[] holding a flag in bit 0 and, in bits 8-15, for how many real frames in a row the texel kept its colour:
+//  - count (flags bit 6), every real frame: the texel the same as in the last real frame (within thr) one more, else 0;
+//  - mask: a texel is HUD when it or one of its neighbours kept its colour while the scene under it moved (below).
+// One frame alone (APK own11-own14, within 3/255) also took flat or dark parts of the moving scene for HUD: they stood still in the predicted frames while
+// everything around them moved (2026-11-27, "a imagem distorcida"). The HUD is drawn the same frame after frame; a moving scene is not, for long
+#include "fg_common.glsl"
+// The HUD proper kept its colour for HUD_FRAMES real frames, and the texels within the radius around it go with it (flags bits 16-17; 0: 1 texel): the antialiased
+// edges of its text and icons change with the scene moving behind them, and within 1 texel they still came in from the side as ghosts (the user, 2026-11-27: the
+// "Progresso de Posto" banner); interpolation asks 2. A texel by itself is kept after frames of its own (flags bits 12-15; 0: HUD_FRAMES): interpolation asks 1,
+// since a texel the same in both real frames is the same in the one between them, whatever it is (not spread around: a flat part of the scene would take a border)
+const uint HUD_FRAMES = 4u;
+uint self_frames() { uint n = (p.flags >> 12) & 15u; return n != 0u ? n : HUD_FRAMES; }
+int hud_radius() { int r = int((p.flags >> 16) & 3u); return r != 0 ? r : 1; }
+uint at(ivec2 o) { return uint(o.y * p.os.x + o.x); }
+bool moving_under(ivec2 o) { vec2 px = mv_at(rs_of(uv_of(o))) * vec2(p.crop.zw); return dot(px, px) > 0.5; }
+bool still_over_motion(ivec2 o, uint frames) { return ((hud[at(o)] >> 8) & 0xffu) >= frames && moving_under(o); }
+shared uint ui_tile_bits;
+// The HUD on a texel of a real frame, for fg_warpi.comp (flags bit 10): 0 none; 0xc000 drawn (text, icons, colour); 0x8000 | k^(1/2.2) * 255 a translucent dark
+// panel, the HDR picture after the HUD the one before times k < 1 in the three channels (the minimap's, the quest list's: the scene in between goes under it,
+// darkened alike). Here and not in the warp: decoding there, in its HUD loops, took it from 13 registers to 16 and 14 waves to 12 (own32, own33: the warp
+// 1.95 -> 3.1 ms with the camera still). flags bit 13 (DM_FG_HUDDIM=0, live): every HUD texel drawn, the panels kept whole as before own32
+const float DIM_G = 1.0 / 2.2;   // shortcut: the final pass's tone curve taken as a 2.2 gamma for a darkening (k^(1/2.2) on the 8-bit picture); measure the curve if panel edges show
+vec3 b10g11r11(uint w) {   // the 5-bit exponents and 6/6/5-bit mantissas moved into a float32's fields (denormals come out ~3e-5: dark, as they are)
+    uvec3 v = uvec3(w & 0x7ffu, (w >> 11) & 0x7ffu, w >> 22), sh = uvec3(6u, 6u, 5u);
+    return uintBitsToFloat((((v >> sh) + 112u) << 23) | ((v & ((uvec3(1u) << sh) - 1u)) << (uvec3(23u) - sh)));
+}
+uint hud_info(ivec2 o, bool prev) {
+    uint i = uint(o.y * p.os.x + o.x), n = uint(p.os.x * p.os.y), wb = prev ? uip[i] : uic[i], wa = prev ? uip[n + i] : uic[n + i];
+    if (wb == wa) return 0u;
+    vec3 b = b10g11r11(wb), a = b10g11r11(wa), d = abs(a - b);
+    // Ignore faint translucent glow halos (e.g. ~15 px green aura around Wirebug HUD icons) whose HDR delta is tiny (<6% of scene and <0.004),
+    // so shadows and 3D background behind the faint outer glow stay smoothly interpolated at 60 fps (own56; DM_FG_HUD_EPS=0, bit 27: off).
+    if ((p.flags & 134217728u) == 0u && max(d.r, max(d.g, d.b)) <= max(max(b.r, max(b.g, b.b)) * 0.06, 0.004)) return 0u;
+    if ((p.flags & 8192u) == 0u) {
+        vec3 k = a / max(b, vec3(1e-6));
+        float lo = min(k.r, min(k.g, k.b)), hi = max(k.r, max(k.g, k.b));   // (6- and 5-bit mantissas: ratios good to ~3%; the scene's HDR values are small, the exposure comes later)
+        // (k up to 1.02: the panels' faded ends darken by a hair, and taken whole they left a step at each end of the minimap's band, own34 shot 001)
+        if (all(greaterThan(b, vec3(2e-4))) && lo > 0.1 && hi < 1.02 && hi - lo < 0.05 + 0.1 * hi) return 0x8000u | uint(round(pow(min((k.r + k.g + k.b) / 3.0, 1.0), DIM_G) * 255.0));
+    }
+    return 0xc000u;
+}
+float cdiff(vec3 a, vec3 b) { vec3 d = abs(a - b); return d.r * 0.5 + d.g + d.b * 0.5; }
+void main() {
+    if ((p.flags & 1024u) != 0u) {
+        // flags bit 12: the previous real frame's bits (2) are this tile's bit 1 from the submission before, made from the same capture: half the reads
+        bool reuse = (p.flags & 4096u) != 0u;
+        uint ti = ui_tile_index(ivec2(gl_WorkGroupID.xy));
+        if (gl_LocalInvocationIndex == 0u) ui_tile_bits = reuse ? (hud[ti] & 1u) << 1 : 0u;   // (bit 2: translucent panel; bit 3: moving 3D HUD in this frame)
+        barrier();
+        // Moving 3D HUD (floating character/companion names during camera turns, own53/54): when camera moved > 2 px, mark solid HUD pixels that were NOT stationary
+        // at pixel and match a non-stationary HUD pixel at pixel - gmv (+-1 px) in prv with bit 0x2000u. Stationary HUD (bars, minimap, quest line) never moves.
+        // Uses push-constant p.gmv (same vector as fg_warpi -> zero mismatch & Early preamble=1). flags bit 24 (DM_FG_HUD_MOVE=0, live): off
+        vec2 gpx = (p.flags & 16777216u) == 0u ? p.gmv * vec2(p.crop.zw) : vec2(0.0);
+        bool check_mov = dot(gpx, gpx) > 4.0;
+        ivec2 gi = ivec2(round(gpx));
+        ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+        if (all(lessThan(pixel, p.os))) {
+            // per texel (the counts' words, unused with this mask): this frame's HUD in bits 0-15, the previous frame's in 16-31 (with reuse, what this word held
+            // as this frame's the submission before); written only where it changed
+            uint i = uint(pixel.y * p.os.x + pixel.x), w = hud[i], c = hud_info(pixel, false), v = reuse ? w & 0xffffu : hud_info(pixel, true);
+            if (check_mov && (c & 0x4000u) != 0u) {
+                vec3 cc = texelFetch(cur, pixel, 0).rgb;
+                bool fixed_here = (v & 0x4000u) != 0u && cdiff(cc, texelFetch(prv, pixel, 0).rgb) < 0.08;
+                if (!fixed_here) {
+                    ivec2 q = pixel - gi;
+                    if (in_crop(q)) {
+                        bool matched = false;
+                        for (int k = 0; k < 5 && !matched; k++) {
+                            ivec2 t = q + ivec2(k == 1 ? -1 : k == 2 ? 1 : 0, k == 3 ? -1 : k == 4 ? 1 : 0);
+                            if (!in_crop(t) || (hud_info(t, true) & 0x4000u) == 0u) continue;
+                            vec3 pt = texelFetch(prv, t, 0).rgb;
+                            if (cdiff(cc, pt) >= 0.16) continue;
+                            bool fixed_t = (hud_info(t, false) & 0x4000u) != 0u && cdiff(texelFetch(cur, t, 0).rgb, pt) < 0.08;
+                            if (!fixed_t) matched = true;
+                        }
+                        if (matched) c |= 0x2000u;
+                    }
+                }
+            }
+            uint bits = (c != 0u ? 1u : 0u) | (!reuse && v != 0u ? 2u : 0u) | ((c & 0xc000u) == 0x8000u ? 4u : 0u) | ((c & 0x2000u) != 0u ? 8u : 0u);
+            if (bits != 0u) atomicOr(ui_tile_bits, bits);
+            uint nw = v << 16 | c; if (nw != w) hud[i] = nw;
+        }
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            hud[ti] = ui_tile_bits & 11u;
+            // the tiles under a translucent panel, for fg_warph.comp's indirect dispatch: run over the whole picture it cost 0.52-0.64 ms a real frame for the
+            // 1-2% of texels it changes (own34; fg.h resets the count before this pass)
+            if ((ui_tile_bits & 4u) != 0u) { uint k = atomicAdd(hud[ui_args()], 1u); hud[ui_args() + 4u + k] = gl_WorkGroupID.x | gl_WorkGroupID.y << 16; }
+        }
+        return;
+    }
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy) + p.crop.xy;
+    if (!in_crop(o)) return;
+    uint w = hud[at(o)];
+    if ((p.flags & 64u) != 0u) {
+        vec3 d = abs(texelFetch(cur, o, 0).rgb - texelFetch(prv, o, 0).rgb);
+        uint n = max(d.r, max(d.g, d.b)) < p.thr ? min(((w >> 8) & 0xffu) + 1u, 255u) : 0u;
+        hud[at(o)] = (w & 1u) | n << 8;
+        return;
+    }
+    bool h = still_over_motion(o, self_frames());
+    int r = hud_radius();
+    for (int y = -r; y <= r && !h; y++) for (int x = -r; x <= r && !h; x++) h = still_over_motion(clamp(o + ivec2(x, y), p.crop.xy, p.crop.xy + p.crop.zw - 1), HUD_FRAMES);
+    hud[at(o)] = (w & ~1u) | (h ? 1u : 0u);   // (the neighbours' counts, in bits this pass never writes)
+}

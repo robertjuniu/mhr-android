@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The gaps of the frame in between (nothing of the next real frame landed: what it covers), once a texel of the scene, before the warp. In the warp it ran for
+// each of the ~2 output texels on a scene texel and kept the search's 24 values in its registers: in a turn the gaps are wide (the camera orbits the hunter, the
+// background moves ~160 texels a game frame and he does not), and the warp took 4.47 ms a real frame against 2.39 still (own35).
+// Of the first texel that landed in each of 8 directions out to 64 texels, the closest one on the far side of the middle depth between the farthest and the
+// nearest of them: the background beside the gap. Into rfil as x | y << 16 | GAP_BG, with the middle depth in rdep (unused at a gap: nothing landed there, and
+// the search reads rdep only where something did). Nothing landed around: rfil stays NONE (the warp takes the previous frame's own motion here).
+// One search for each 2x2 block of the scene with a gap in it, from its first gap texel, written to all of them: in a turn the gaps are ~20% of the scene and
+// the search, 8 directions out to 64 texels in ridx, took 1.39-1.50 ms a real frame searched for every texel (own37; 0.26 ms with the camera still).
+// fg.h runs it only for interpolation with the gaps' search (not DM_FG_HOLE=0, flags bit 5), over half the scene's size. Read by fg_warpi.glsl
+#include "fg_common.glsl"
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy) * 2, q = ivec2(-1);
+    uint gaps = 0u;   // which of the block's 4 texels are gaps (bit i: b + (i & 1, i >> 1))
+    for (int i = 0; i < 4; i++) { ivec2 t = b + ivec2(i & 1, i >> 1); if (in_rs(t) && rfil[ri(t)] == NONE) { gaps |= 1u << i; if (q.x < 0) q = t; } }
+    if (gaps == 0u) return;
+    bool refine = (p.flags & 2097152u) == 0u;
+    float hz[8]; uint hx[8]; int hr[8]; float zb = 2.0, zn = -1.0;
+    for (int k = 0; k < 8; k++) {
+        ivec2 dir = ivec2(k < 4 ? (k & 1) * 2 - 1 : 0, k < 4 ? 0 : (k & 1) * 2 - 1);
+        if (k >= 2 && k < 4) dir = ivec2(k == 2 ? 1 : -1, k == 2 ? 1 : -1);
+        if (k >= 6) dir = ivec2(k == 6 ? 1 : -1, k == 6 ? -1 : 1);
+        hx[k] = NONE; hr[k] = 128; hz[k] = -1.0;
+        for (int r = 1; r <= 64; r *= 2) {
+            ivec2 n = q + dir * r;
+            if (!in_rs(n)) break;
+            uint x = ridx[ri(n)];   // (ridx, not rfil: this pass writes rfil at other gaps)
+            if (x != NONE) {
+                float nz = near_of(rdep[ri(n)]);
+                int hi = r;
+                zn = max(zn, nz);
+                if (refine && r >= 4) {
+                    int lo = r >> 1;
+                    for (int s = 0; s < 3 && hi - lo > 1; s++) {
+                        int mid = (lo + hi) >> 1;
+                        uint mi = ri(q + dir * mid), mx = ridx[mi];
+                        if (mx == NONE) lo = mid;
+                        else {
+                            float mz = near_of(rdep[mi]);
+                            if (mz <= nz * 1.15 + 1e-5) { hi = mid; x = mx; nz = mz; }
+                            else { zn = max(zn, mz); lo = mid; }
+                        }
+                    }
+                }
+                hx[k] = x; hr[k] = hi; hz[k] = nz; zb = min(zb, nz); zn = max(zn, nz); break;
+            }
+        }
+    }
+    if (zn < 0.0) return;
+    float zt = zn > zb * 1.1 + 1e-5 ? 0.5 * (zb + zn) : 2.0;   // nearer than this is the occluder (2: no occluder around)
+    uint qb = NONE; int rb = 256;
+    float zpick = min(zt, zb * 1.15 + 1e-5);   // stay on the farthest plane around the gap so mid-depth companions and background do not alternate
+    for (int k = 0; k < 8; k++) if (hx[k] != NONE && hz[k] <= zpick && hr[k] < rb) { rb = hr[k]; qb = hx[k]; }
+    for (int i = 0; i < 4; i++) if ((gaps & (1u << i)) != 0u) { uint ci = ri(b + ivec2(i & 1, i >> 1)); rdep[ci] = floatBitsToUint(zt); rfil[ci] = qb | GAP_BG; }
+}
