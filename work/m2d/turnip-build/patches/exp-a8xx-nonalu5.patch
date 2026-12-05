@@ -1,0 +1,13 @@
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index d004c829..0173fe8c 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -320,6 +320,8 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+          compiler->delay_slots.non_alu = 5;
+          compiler->delay_slots.cat3_src2_read = 1;
+       }
++      if (compiler->gen == 8)   /* rise port, hazard test: a8xx needs 3 cycles ALU -> ALU (2 reads stale registers); ALU -> SFU/tex/mem/flow tried at 5 */
++         compiler->delay_slots.non_alu = 5;
+    } else {
+       compiler->max_const_pipeline = 512;
+       compiler->max_const_geom = 512;

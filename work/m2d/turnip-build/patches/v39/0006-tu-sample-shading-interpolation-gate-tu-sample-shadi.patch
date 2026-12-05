@@ -1,0 +1,28 @@
+From b5ec490781e1c3c9703be92c1b193ef504453263 Mon Sep 17 00:00:00 2001
+From: v39-rebuild <v39@local>
+Date: Sat, 21 Nov 2026 14:47:49 -0300
+Subject: [PATCH 6/8] tu: sample-shading interpolation gate
+ (tu-sample-shading-gate.patch; V39 recipe step 7)
+
+---
+ src/freedreno/vulkan/tu_shader.cc | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 103790a4..2f1318b2 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3580,8 +3580,8 @@ tu_lower_nir(struct tu_device *dev,
+    if (!key->multiview_mask)
+       tu_nir_lower_view_to_zero(nir);
+ 
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT && key->force_sample_interp) {
+-      nir->info.fs.uses_sample_shading = true;
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && key->force_sample_interp &&
++       nir->info.fs.uses_sample_shading) {
+       nir_foreach_shader_in_variable(var, nir) {
+          if (!var->data.centroid)
+             var->data.sample = true;
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,58 @@
+From d1fd469063f1408ae96acdfdce6fea5774aa56c9 Mon Sep 17 00:00:00 2001
+From: v39-rebuild <v39@local>
+Date: Tue, 24 Nov 2026 22:04:00 -0300
+Subject: [PATCH] ir3: on GPUs with early preamble, drop texture descriptor
+ prefetches whose index needs a1.x (a 4-bit cat5 immediate does not hold it):
+ the preamble's constant stores past c[255] also need a1.x, waited for the
+ prefetch with their values held in the full shared file, and the copy to a
+ GPR made the whole preamble late (two Monster Hunter Rise village pixel
+ shaders); latepreamble switches it back
+
+---
+ src/freedreno/ir3/ir3_nir_opt_preamble.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index f62adc23..d19151ca 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -811,6 +811,24 @@ prefetch_index_is_immediate(nir_def *desc)
+           nir_src_as_uint(bindless->src[0]) < 256;
+ }
+ 
++/* rise port: a texture prefetch (cat5) takes its descriptor index as a 4-bit immediate; a larger index
++ * goes through a1.x, which the preamble's own constant stores past c[255] also need. The stores then wait
++ * for the prefetch with their values held in the shared file, and when it is full those values move to
++ * normal GPRs: one GPR makes the whole preamble late (Monster Hunter Rise, `sam ... t#16, a1.x`).
++ */
++static bool
++prefetch_index_fits_cat5(nir_def *desc)
++{
++   if (!desc)
++      return true;
++
++   nir_intrinsic_instr *bindless = ir3_bindless_resource(nir_src_for_ssa(desc));
++   if (!bindless)
++      return true;
++
++   return nir_src_is_const(bindless->src[0]) && nir_src_as_uint(bindless->src[0]) < 16;
++}
++
+ /* Prefetch descriptors in the preamble. This is an optimization introduced on
+  * a7xx, mainly useful when the preamble is an early preamble, and replaces the
+  * use of CP_LOAD_STATE on a6xx to prefetch descriptors in HLSQ.
+@@ -901,6 +919,11 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+          if (keep_early_preamble && !is_speculatable)
+             continue;
+ 
++         /* rise port: see prefetch_index_fits_cat5 */
++         if (keep_early_preamble && instr->type == nir_instr_type_tex &&
++             (!prefetch_index_fits_cat5(descs[0]) || !prefetch_index_fits_cat5(descs[1])))
++            continue;
++
+          /* If the preamble hasn't been created then this descriptor isn't a
+           * duplicate and we will definitely insert an instruction, so create
+           * the preamble if it hasn't already been created.
+-- 
+2.55.0.windows.5
+

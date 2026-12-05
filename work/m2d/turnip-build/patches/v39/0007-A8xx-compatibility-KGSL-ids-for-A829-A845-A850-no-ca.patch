@@ -1,0 +1,128 @@
+From 0fe2367f2bb9229f11cba8eda4d3566ac0e78bde Mon Sep 17 00:00:00 2001
+From: v39-rebuild <v39@local>
+Date: Sat, 21 Nov 2026 14:48:04 -0300
+Subject: [PATCH 7/8] A8xx compatibility: KGSL ids for A829/A845/A850, no cat4
+ repeat on A845/A850, process-wide memory budget, LRZ CNTL reset after the
+ end-of-pass flush, nir 32-bit offset wrap (the fdl NUM_ELEMENTS fix is
+ already in the base); V39 recipe step 8
+
+---
+ src/compiler/nir/nir_lower_explicit_io.c  | 6 ++++++
+ src/freedreno/common/freedreno_devices.py | 8 ++++++--
+ src/freedreno/ir3/ir3.c                   | 3 +++
+ src/freedreno/vulkan/tu_device.cc         | 6 +++++-
+ src/freedreno/vulkan/tu_lrz.cc            | 3 +++
+ 5 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/compiler/nir/nir_lower_explicit_io.c b/src/compiler/nir/nir_lower_explicit_io.c
+index 0a8aa0d9..7a898c3e 100644
+--- a/src/compiler/nir/nir_lower_explicit_io.c
++++ b/src/compiler/nir/nir_lower_explicit_io.c
+@@ -1251,6 +1251,12 @@ explicit_io_offset_from_deref(nir_builder *b, nir_deref_instr *deref,
+          offset = nir_amul_imm(b, index, stride);
+       }
+ 
++      /* Keep ((index * stride) mod 2^32) >> shift: vkd3d-proton raw buffer
++       * indices rely on the 32-bit byte offset wrapping.
++       */
++      if (shift && offset_bit_size == 32)
++         offset = nir_iand_imm(b, offset, UINT32_MAX >> shift);
++
+       return offset;
+    }
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 4f2f1950..184668b7 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1594,7 +1594,9 @@ add_gpus([
+ add_gpus([
+         GPUId(chip_id=0xffff44030a20, name="Adreno (TM) 829"),
+         GPUId(chip_id=0x44030a20, name="Adreno (TM) 829"), # KGSL
+-    ], A6xxGPUInfo(
++            GPUId(chip_id=0x44030A00, name="Adreno (TM) 829"), # KGSL
++        GPUId(chip_id=0xffff44030A00, name="Adreno (TM) 829"), # KGSL
++], A6xxGPUInfo(
+         CHIP.A8XX,
+         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2,
+          GPUProps(
+@@ -1634,7 +1636,9 @@ add_gpus([
+ 
+ add_gpus([
+         GPUId(chip_id=0xffff44050A31, name="Adreno (TM) 840"),
+-    ], A6xxGPUInfo(
++            GPUId(chip_id=0x44041430, name="Adreno (TM) 845"), # KGSL
++        GPUId(chip_id=0x44051431, name="Adreno (TM) 850"), # KGSL
++], A6xxGPUInfo(
+         CHIP.A8XX,
+         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2,
+          GPUProps(shading_rate_matches_vk = True)],
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index f217455a..bee8d688 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -2108,6 +2108,9 @@ ir3_supports_rpt(struct ir3_compiler *compiler, unsigned opc)
+    case 3:
+       return opc != OPC_DP2ACC && opc != OPC_DP4ACC;
+    case 4:
++      if (compiler->dev_id->chip_id == UINT64_C(0x44041430) ||
++          compiler->dev_id->chip_id == UINT64_C(0x44051431))
++         return false;
+       return opc != OPC_RCP;
+    default:
+       return false;
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 84fad730..a73bb5df 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -2166,6 +2166,8 @@ tu_get_system_heap_size(struct tu_physical_device *physical_device)
+    return available_ram;
+ }
+ 
++static uint64_t tu_process_heap_used;
++
+ static inline VkDeviceSize
+ tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_used)
+ {
+@@ -2207,7 +2209,7 @@ tu_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pdev,
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
+          VkPhysicalDeviceMemoryBudgetPropertiesEXT *memory_budget_props =
+             static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT *>(ext);
+-         memory_budget_props->heapUsage[0] = p_atomic_read(&physical_device->heap.used);
++         memory_budget_props->heapUsage[0] = p_atomic_read(&tu_process_heap_used);
+          memory_budget_props->heapBudget[0] = tu_get_budget_memory(physical_device, memory_budget_props->heapUsage[0]);
+ 
+          /* The heapBudget and heapUsage values must be zero for array elements
+@@ -3583,6 +3585,7 @@ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                        "Out of heap memory");
+    }
++   p_atomic_add(&tu_process_heap_used, bo->size);
+    return VK_SUCCESS;
+ }
+ 
+@@ -3672,6 +3675,7 @@ _tu_destroy_memory(struct tu_device *device,
+ {
+    if (mem->bo) {
+       p_atomic_add(&device->physical_device->heap.used, -mem->bo->size);
++      p_atomic_add(&tu_process_heap_used, -mem->bo->size);
+       tu_bo_finish(device, mem->bo);
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index 1ae27c24..084fc5fa 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -929,6 +929,9 @@ tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    } else {
+       tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
+    }
++
++   if (CHIP >= A8XX)
++      tu6_write_lrz_cntl<CHIP>(cmd, cs, {});
+ }
+ TU_GENX(tu_lrz_tiling_end);
+ 
+-- 
+2.55.0.windows.5
+

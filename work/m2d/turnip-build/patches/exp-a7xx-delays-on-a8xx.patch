@@ -1,0 +1,2 @@
+# Experiment 2026-11-17, rejected by the hazard test (outputs wrong and different run to run):
+# src/freedreno/ir3/ir3_compiler.c: `if (compiler->gen == 7)` -> `if (compiler->gen >= 7)` (alu_to_alu 3 -> 2, non_alu 6 -> 5, cat3_src2_read 2 -> 1 on a8xx)

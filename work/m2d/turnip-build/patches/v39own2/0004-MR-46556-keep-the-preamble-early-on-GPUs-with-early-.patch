@@ -1,0 +1,336 @@
+From 3e52c4cd9f9332e637ce7a1cd8ea57a6d5da3e71 Mon Sep 17 00:00:00 2001
+From: v39-rebuild <v39@local>
+Date: Sun, 22 Nov 2026 17:23:23 -0300
+Subject: [PATCH 4/4] MR !46556 (keep the preamble early on GPUs with early
+ preamble) and MR !46589 (A8xx compute workgroup tile height), each with an
+ IR3_SHADER_DEBUG switch back to the old behaviour (latepreamble, a7cstile;
+ both in the pipeline key)
+
+---
+ src/compiler/nir/nir.h                        |   7 ++
+ src/compiler/nir/nir_opt_preamble.c           |   6 +
+ src/freedreno/computerator/a6xx.cc            |  15 ++-
+ src/freedreno/ir3/ir3_compiler.c              |   2 +
+ src/freedreno/ir3/ir3_compiler.h              |   3 +
+ src/freedreno/ir3/ir3_nir_opt_preamble.c      | 117 ++++++++++++++++++
+ src/freedreno/vulkan/tu_shader.cc             |  22 +++-
+ .../drivers/freedreno/a6xx/fd6_compute.cc     |  15 ++-
+ 8 files changed, 175 insertions(+), 12 deletions(-)
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 74725119..677e315d 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -7460,6 +7460,13 @@ typedef struct nir_opt_preamble_options {
+     */
+    nir_instr_filter_cb avoid_instr_cb;
+ 
++   /* Optional. Return false for instructions which must stay in the main
++    * shader, e.g. because the backend can only execute a restricted set of
++    * operations in its preamble. Nothing depending on such an instruction
++    * can be moved either. load_const and undef are never passed.
++    */
++   nir_instr_filter_cb can_move_instr_cb;
++
+    const void *cb_data;
+ } nir_opt_preamble_options;
+ 
+diff --git a/src/compiler/nir/nir_opt_preamble.c b/src/compiler/nir/nir_opt_preamble.c
+index d9a8d133..c68158ff 100644
+--- a/src/compiler/nir/nir_opt_preamble.c
++++ b/src/compiler/nir/nir_opt_preamble.c
+@@ -269,6 +269,12 @@ can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
+    if (ctx->nonuniform_cf_nesting > 0 && !instr_can_speculate(instr))
+       return false;
+ 
++   if (ctx->options->can_move_instr_cb &&
++       instr->type != nir_instr_type_load_const &&
++       instr->type != nir_instr_type_undef &&
++       !ctx->options->can_move_instr_cb(instr, ctx->options->cb_data))
++      return false;
++
+    switch (instr->type) {
+    case nir_instr_type_tex: {
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+diff --git a/src/freedreno/computerator/a6xx.cc b/src/freedreno/computerator/a6xx.cc
+index ec187abd..04169e7d 100644
+--- a/src/freedreno/computerator/a6xx.cc
++++ b/src/freedreno/computerator/a6xx.cc
+@@ -216,10 +216,17 @@ cs_program_emit_regs(fd_cs &cs, struct kernel *kernel)
+          .threadsize = thrsz,
+       ));
+    } else {
+-      unsigned tile_height = (local_size[1] % 8 == 0)   ? 3
+-                             : (local_size[1] % 4 == 0) ? 5
+-                             : (local_size[1] % 2 == 0) ? 9
+-                                                        : 17;
++      unsigned tile_height;
++      if (CHIP >= A8XX) {
++         /* A8XX: 16 / p, p = largest power of two dividing local_size_y,
++          * clamped to 16. See tu_shader.cc. */
++         tile_height = 16 / MIN2((unsigned) (local_size[1] & -local_size[1]), 16u);
++      } else {
++         tile_height = (local_size[1] % 8 == 0)   ? 3
++                       : (local_size[1] % 4 == 0) ? 5
++                       : (local_size[1] % 2 == 0) ? 9
++                                                  : 17;
++      }
+ 
+       crb.add(SP_CS_WGE_CNTL(CHIP,
+          .linearlocalidregid = INVALID_REG,
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index cc616973..2051f9a4 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -38,6 +38,8 @@ static const struct debug_named_value shader_debug_options[] = {
+    {"expandrpt",  IR3_DBG_EXPANDRPT,  "Expand rptN instructions"},
+    {"noaliastex", IR3_DBG_NOALIASTEX, "Don't use alias.tex"},
+    {"noaliasrt",  IR3_DBG_NOALIASRT,  "Don't use alias.rt"},
++   {"latepreamble", IR3_DBG_LATEPREAMBLE, "Let hoisting turn an early preamble late (before MR !46556)"},
++   {"a7cstile",   IR3_DBG_A7CSTILE,   "A7xx compute workgroup tile height on A8xx (before MR !46589)"},
+    {"asmroundtrip", IR3_DBG_ASM_ROUNDTRIP, "Disassemble, reassemble and compare every shader"},
+    {"thread64",   IR3_DBG_THREAD64,   "Prefer 64-thread wave size (when available)"},
+ #if MESA_DEBUG
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 7841fb83..c9551057 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -333,6 +333,9 @@ enum ir3_shader_debug {
+    IR3_DBG_RAMSGS = BITFIELD_BIT(23),
+    IR3_DBG_NOALIASTEX = BITFIELD_BIT(24),
+    IR3_DBG_NOALIASRT = BITFIELD_BIT(25),
++   /* rise port A/B switches (in the pipeline key, so each side keeps its own cache): */
++   IR3_DBG_LATEPREAMBLE = BITFIELD_BIT(26),   /* the preamble may turn late again (before MR !46556) */
++   IR3_DBG_A7CSTILE = BITFIELD_BIT(27),       /* A7xx compute workgroup tile height on A8xx (before MR !46589) */
+ };
+ 
+ extern enum ir3_shader_debug ir3_shader_debug;
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 2b74b03d..f62adc23 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -278,6 +278,64 @@ avoid_instr(const nir_instr *instr, const void *data)
+    return intrin->intrinsic == nir_intrinsic_bindless_resource_ir3;
+ }
+ 
++/* An early preamble runs before any wave of the draw/dispatch is launched, even
++ * when no wave is launched at all, and has no GPRs. So it can only contain
++ * speculatable loads and instructions whose results live in shared registers.
++ * A single instruction that breaks this turns the whole preamble into a late
++ * one, where the first wave executes it while every other wave of the draw
++ * waits. That stall costs far more than hoisting the instruction saves, so on
++ * GPUs with early preamble keep such instructions (and everything derived from
++ * them) in the main shader:
++ *
++ * - texture/image/SSBO instructions, which always write GPRs;
++ * - loads that are not ACCESS_CAN_SPECULATE.
++ */
++static bool
++can_move_instr(const nir_instr *instr, const void *data)
++{
++   const struct ir3_shader_variant *v = data;
++
++   if (!v->compiler->info->props.has_early_preamble ||
++       (ir3_shader_debug & (IR3_DBG_NOEARLYPREAMBLE | IR3_DBG_LATEPREAMBLE)))
++      return true;
++
++   if (instr->type == nir_instr_type_tex)
++      return false;
++
++   if (instr->type != nir_instr_type_intrinsic)
++      return true;
++
++   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++
++   /* An early preamble also runs for draws/dispatches that launch no waves,
++    * so it may only contain loads that are safe to speculate.
++    */
++   if (nir_intrinsic_has_access(intrin) &&
++       !(nir_intrinsic_access(intrin) & ACCESS_CAN_SPECULATE))
++      return false;
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_image_levels:
++   case nir_intrinsic_bindless_image_levels:
++   case nir_intrinsic_image_samples:
++   case nir_intrinsic_bindless_image_samples:
++   case nir_intrinsic_image_size:
++   case nir_intrinsic_bindless_image_size:
++   case nir_intrinsic_image_load:
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_image_samples_identical:
++   case nir_intrinsic_get_ssbo_size:
++   case nir_intrinsic_load_ssbo:
++   case nir_intrinsic_load_ssbo_ir3:
++      return false;
++   case nir_intrinsic_load_global_offset:
++      /* ldg.k writes the const file directly. */
++      return ir3_nir_can_lower_to_ldg_k(intrin);
++   default:
++      return true;
++   }
++}
++
+ bool
+ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+ {
+@@ -303,6 +361,7 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+       .preamble_storage_size[nir_preamble_class_general] = max_size,
+       .instr_cost_cb = instr_cost,
+       .avoid_instr_cb = avoid_instr,
++      .can_move_instr_cb = can_move_instr,
+       .rewrite_cost_cb = rewrite_cost,
+       .cb_data = v,
+    };
+@@ -716,6 +775,42 @@ should_prefetch_descriptor(nir_def *desc)
+    return desc != NULL && ir3_bindless_resource(nir_src_for_ssa(desc));
+ }
+ 
++static bool
++preamble_impl_is_speculatable(nir_function_impl *preamble)
++{
++   nir_foreach_block (block, preamble) {
++      nir_foreach_instr (instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         if (nir_intrinsic_has_access(intrin) &&
++             !(nir_intrinsic_access(intrin) & ACCESS_CAN_SPECULATE))
++            return false;
++      }
++   }
++
++   return true;
++}
++
++/* The prefetch instructions take the descriptor index either as an 8-bit
++ * immediate (cat6, and cat5 with a1.x) or in a normal register. Return
++ * whether no register is needed for this descriptor.
++ */
++static bool
++prefetch_index_is_immediate(nir_def *desc)
++{
++   if (!desc)
++      return true;
++
++   nir_intrinsic_instr *bindless = ir3_bindless_resource(nir_src_for_ssa(desc));
++   if (!bindless)
++      return true;
++
++   return nir_src_is_const(bindless->src[0]) &&
++          nir_src_as_uint(bindless->src[0]) < 256;
++}
++
+ /* Prefetch descriptors in the preamble. This is an optimization introduced on
+  * a7xx, mainly useful when the preamble is an early preamble, and replaces the
+  * use of CP_LOAD_STATE on a6xx to prefetch descriptors in HLSQ.
+@@ -735,6 +830,14 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+    bool progress = false;
+    struct prefetch_state state = {};
+ 
++   /* See below: on GPUs with early preamble, don't let a prefetch be the
++    * reason the preamble can't be early.
++    */
++   bool keep_early_preamble =
++      v->compiler->info->props.has_early_preamble &&
++      !(ir3_shader_debug & (IR3_DBG_NOEARLYPREAMBLE | IR3_DBG_LATEPREAMBLE)) &&
++      (!preamble || preamble_impl_is_speculatable(preamble));
++
+    nir_def **preamble_defs =
+       calloc(const_state->allocs.consts[IR3_CONST_ALLOC_PREAMBLE].size_vec4 * 4,
+              sizeof(nir_def *));
+@@ -780,10 +883,24 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+              !ir3_def_is_rematerializable_for_preamble(descs[1], preamble_defs))
+             continue;
+ 
++         /* An early preamble has no GPRs: if the index of the descriptor has
++          * to be passed in a register, the prefetch turns the whole preamble
++          * into a late one, where every other wave waits for the first one to
++          * execute it. A prefetch is only a hint, so drop it instead.
++          */
++         if (keep_early_preamble &&
++             (!prefetch_index_is_immediate(descs[0]) ||
++              !prefetch_index_is_immediate(descs[1])))
++            continue;
++
+          bool is_speculatable =
+             (!descs[0] || is_descriptor_prefetch_speculatable(descs[0])) &&
+             (!descs[1] || is_descriptor_prefetch_speculatable(descs[1]));
+ 
++         /* Likewise, an early preamble must be speculatable as a whole. */
++         if (keep_early_preamble && !is_speculatable)
++            continue;
++
+          /* If the preamble hasn't been created then this descriptor isn't a
+           * duplicate and we will definitely insert an instruction, so create
+           * the preamble if it hasn't already been created.
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 2f1318b2..e77381af 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2421,6 +2421,15 @@ tu6_emit_xs_constants(
+    }
+ }
+ 
++/* A8XX: the Qualcomm driver programs 16 / p, where p is the largest
++ * power of two dividing local_size_y, clamped to 16. A7XX uses 16 / p + 1
++ * with p clamped to 8. */
++static unsigned
++tu_a8xx_cs_wgtile_height(unsigned local_size_y)
++{
++   return 16 / MIN2(local_size_y & -local_size_y, 16u);
++}
++
+ template <chip CHIP>
+ static void
+ tu6_emit_cs_config(struct tu_cs *cs,
+@@ -2491,10 +2500,15 @@ tu6_emit_cs_config(struct tu_cs *cs,
+                                   .threadsize = thrsz));
+       }
+    } else {
+-      unsigned tile_height = (v->local_size[1] % 8 == 0)   ? 3
+-                             : (v->local_size[1] % 4 == 0) ? 5
+-                             : (v->local_size[1] % 2 == 0) ? 9
+-                                                           : 17;
++      unsigned tile_height;
++      if (CHIP >= A8XX && !(ir3_shader_debug & IR3_DBG_A7CSTILE)) {
++         tile_height = tu_a8xx_cs_wgtile_height(v->local_size[1]);
++      } else {
++         tile_height = (v->local_size[1] % 8 == 0)   ? 3
++                       : (v->local_size[1] % 4 == 0) ? 5
++                       : (v->local_size[1] % 2 == 0) ? 9
++                                                     : 17;
++      }
+       crb.add(SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0),
+                              .threadsize = thrsz_cs,
+                              .workgrouprastorderzfirsten = true,
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+index 59d7b9ce..4716f5ca 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+@@ -39,10 +39,17 @@ cs_program_emit_local_size(struct fd_screen *screen, fd_crb &crb,
+       .supports_double_threadsize ? thrsz : THREAD128;
+ 
+    if (CHIP >= A7XX) {
+-      unsigned tile_height = (local_size[1] % 8 == 0)   ? 3
+-                             : (local_size[1] % 4 == 0) ? 5
+-                             : (local_size[1] % 2 == 0) ? 9
+-                                                           : 17;
++      unsigned tile_height;
++      if (CHIP >= A8XX) {
++         /* A8XX: 16 / p, p = largest power of two dividing local_size_y,
++          * clamped to 16. See tu_shader.cc. */
++         tile_height = 16 / MIN2((unsigned) (local_size[1] & -local_size[1]), 16u);
++      } else {
++         tile_height = (local_size[1] % 8 == 0)   ? 3
++                       : (local_size[1] % 4 == 0) ? 5
++                       : (local_size[1] % 2 == 0) ? 9
++                                                  : 17;
++      }
+ 
+       crb.add(SP_CS_WGE_CNTL(CHIP,
+          .linearlocalidregid = INVALID_REG,
+-- 
+2.55.0.windows.5
+

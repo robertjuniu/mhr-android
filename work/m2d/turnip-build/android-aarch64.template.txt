@@ -1,0 +1,18 @@
+[binaries]
+ar = '@NDK_BIN@/llvm-ar.exe'
+c = ['@NDK_BIN@/clang.exe', '--target=aarch64-linux-android35']
+cpp = ['@NDK_BIN@/clang++.exe', '--target=aarch64-linux-android35', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+c_ld = 'lld'
+cpp_ld = 'lld'
+strip = '@NDK_BIN@/llvm-strip.exe'
+nm = '@NDK_BIN@/llvm-nm.exe'
+
+[built-in options]
+c_args = ['-D__ANDROID__', '-Wno-error', '-Wno-deprecated-declarations']
+cpp_args = ['-D__ANDROID__', '-Wno-error', '-Wno-deprecated-declarations']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'

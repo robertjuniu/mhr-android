@@ -1,0 +1,71 @@
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 3f7bb6fb..74e916aa 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -102,8 +102,29 @@ struct ir3_sched_ctx {
+     */
+    int sy_index, first_outstanding_sy_index;
+    int ss_index, first_outstanding_ss_index;
++
++   /* rise port: live values relative to the block's start (live_effect of each scheduled instruction), for latency-first picks */
++   int rel_live;
+ };
+ 
++static int live_effect(struct ir3_instruction *instr);
++
++/* rise port, IR3_SCHED_LAT=<n>: when the register-pressure choice (Goodman/Hsu CSR) would have to wait (delay > 0) and a ready instruction exists
++ * whose live values keep the block within n scalar components above its start, take the ready one with the longest path to the end: the delay is
++ * hidden by work that is needed anyway. 0 or unset: upstream's choice. Measured with game-prof/vk-shaderbench.c (registers, waves, nops). */
++static int
++sched_lat_budget(void)
++{
++   static int b = -1;
++   if (b < 0) {
++      const char *e = getenv("IR3_SCHED_LAT");
++      b = e ? atoi(e) : 0;
++      if (b < 0)
++         b = 0;
++   }
++   return b;
++}
++
+ struct ir3_sched_node {
+    struct dag_node dag; /* must be first for util_dynarray_foreach */
+    struct ir3_instruction *instr;
+@@ -251,6 +272,8 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
+    assert(ctx->block == instr->block);
+ 
++   ctx->rel_live += live_effect(instr);   /* (before the uses are updated) */
++
+    /* remove from depth list:
+     */
+    list_delinit(&instr->node);
+@@ -920,6 +943,19 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
+       return chosen->instr;
+ 
+    chosen = choose_instr_dec(ctx, notes, true);
++   if (chosen && node_delay(ctx, chosen) > 0 && sched_lat_budget()) {
++      struct ir3_sched_node *alt = NULL;
++      foreach_sched_node (n, &ctx->dag->heads) {
++         if (node_delay(ctx, n) || should_defer(ctx, n->instr) || n->output || !check_instr(ctx, notes, n->instr))
++            continue;
++         if (ctx->rel_live + live_effect(n->instr) > sched_lat_budget())
++            continue;
++         if (!alt || alt->max_delay < n->max_delay)
++            alt = n;
++      }
++      if (alt && alt->max_delay >= chosen->max_delay)
++         chosen = alt;
++   }
+    if (chosen)
+       return chosen->instr;
+ 
+@@ -1174,6 +1210,7 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+    ctx->addr1 = NULL;
+    ctx->sy_delay = 0;
+    ctx->ss_delay = 0;
++   ctx->rel_live = 0;
+    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
+    ctx->ss_index = ctx->first_outstanding_ss_index = 0;
+ 

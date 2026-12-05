@@ -1,0 +1,27 @@
+From 5b994faff065ae2d0056d6edc962a204b89f6bbe Mon Sep 17 00:00:00 2001
+From: v39-rebuild <v39@local>
+Date: Sun, 22 Nov 2026 17:23:07 -0300
+Subject: [PATCH 3/4] upstream 2860cb49: ir3: don't align preamble allocs to
+ const_upload_unit
+
+---
+ src/freedreno/ir3/ir3_nir_opt_preamble.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 53bce135..2b74b03d 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -311,8 +311,7 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+    bool progress = nir_opt_preamble(nir, &options, &size);
+ 
+    if (!v->binning_pass) {
+-      uint32_t preamble_size_vec4 =
+-         align(DIV_ROUND_UP(size, 4), v->compiler->const_upload_unit);
++      uint32_t preamble_size_vec4 = DIV_ROUND_UP(size, 4);
+       ir3_const_alloc(&ir3_const_state_mut(v)->allocs, IR3_CONST_ALLOC_PREAMBLE,
+                       preamble_size_vec4, v->compiler->const_upload_unit);
+    }
+-- 
+2.55.0.windows.5
+
