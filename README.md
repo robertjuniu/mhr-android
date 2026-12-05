@@ -73,7 +73,7 @@ The app does not contain the game. You bring your own copy and the keys of your 
 
 | | |
 |---|---|
-| **Phone** | A Snapdragon 8 Elite phone (Adreno 830). Developed and tested on a Samsung Galaxy S25. Other Adreno 8xx phones may work but have not been tried. |
+| **Phone** | A Snapdragon 8 Elite phone (Adreno 830). Developed and tested on a Samsung Galaxy S25. Other Adreno 8xx and Mali (Mediatek) phones may work but have not been tried. |
 | **Android** | Android 10 or newer, arm64. |
 | **Game** | Monster Hunter Rise with the Sunbreak expansion, updated to **16.0.2** (title `0100B04011742000`), as XCI or NSP files dumped from a copy you own. Downloadable content you own is picked up too. |
 | **Keys** | The `prod.keys` file dumped from your own Nintendo Switch. |
