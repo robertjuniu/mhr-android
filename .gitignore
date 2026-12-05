@@ -1,0 +1,44 @@
+# Game files and keys never belong in this repository
+*.xci
+*.nsp
+*.nsz
+*.nca
+*.pak
+*.keys
+*.key
+prod.keys
+title.keys
+RomFS/
+ExeFS/
+saves/
+*.sav
+
+# Signing keys
+signing-key.json
+*.jks
+*.keystore
+
+# Build outputs and inputs made from the game
+*.apk
+*.so
+*.o
+*.d
+*.dmsv
+work/nx2android/
+work/toolchains/
+work/m1b/
+work/m2d/host-gpu-feed/
+work/m2d/host-cumul/
+work/m2d/drivers/
+work/m2d/conv/out/
+work/m2d/conv/nxconv/bin/
+work/m2d/conv/nxconv/obj/
+work/m2d/launcher/build/
+work/m2d/mission-paged-*-shaders.h
+
+# Local files
+__pycache__/
+*.pyc
+.vs/
+.idea/
+.vscode/

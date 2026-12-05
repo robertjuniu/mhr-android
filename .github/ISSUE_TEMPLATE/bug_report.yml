@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Please do not attach or ask for game files, keys or links to them: those issues are closed without a reply.
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Shown in the top corner of the launcher.
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version
+      placeholder: "Galaxy S25 (SM-S931B), Android 16"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did it happen?
+      options:
+        - During the setup (keys, game files, conversion)
+        - In the launcher
+        - In the game
+        - Importing a save or a driver
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: If you can, attach `log.txt` from `Android/data/org.nx2a.rise.m1b/files/`. It never contains your keys, but it can show the names of your game files, so look it over before attaching.
