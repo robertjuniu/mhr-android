@@ -1,0 +1,14 @@
+# Welcome to MHR Android 0.1.0
+This is the first public version. It runs your own copy of Monster Hunter Rise: Sunbreak (version 16.0.2) on your phone, with your own console keys. Nothing from the game comes with the app.
+
+# Everything happens on your phone
+Pick your XCI or NSP files and your prod.keys in Settings and the app does the rest: it maps the game files so they are read straight from your XCI, prepares the game's code for Android and translates its 63 thousand shaders. It takes a few minutes, keeps going in the background and picks up where it stopped if you close the app.
+
+# 60 frames on screen
+Frame generation creates a frame between every two real ones using the game's own motion vectors and depth. Menus and the HUD stay sharp and are kept out of it, and the screen pacing keeps the input delay low. You can also play at 60 real frames or lock it to 30.
+
+# Settings before you play
+Resolution (720p or 1080p), frame generation, 30 or 60 frames, low latency, FPS counter, game volume, vibration, on-screen controls and language (Português or English). The pause menu keeps the same options while you play.
+
+# Your saves and your driver
+Bring a save exported as a .zip from a Switch emulator; your current save is backed up first. You can also import your own Turnip driver as an AdrenoTools .zip and switch back to the built-in one at any time.
