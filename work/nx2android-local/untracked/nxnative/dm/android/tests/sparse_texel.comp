@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 1) in;
+#ifdef STORAGE
+layout(set = 0, binding = 0, r32ui) uniform uimageBuffer source_data;
+#else
+layout(set = 0, binding = 0) uniform usamplerBuffer source_data;
+#endif
+layout(set = 0, binding = 1, std430) buffer Output { uint words[]; } output_data;
+void main() {
+    for (int i = 0; i < 4; i++) {
+#ifdef STORAGE
+        uint value = imageLoad(source_data, i).x;
+        imageStore(source_data, i, uvec4(value + 100));
+#else
+        uint value = texelFetch(source_data, i).x;
+#endif
+        output_data.words[i] = value;
+    }
+}

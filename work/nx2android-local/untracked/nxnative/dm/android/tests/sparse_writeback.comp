@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { uint amount; uint first; uint second; } input_data;
+layout(set = 0, binding = 1, std430) buffer Count { uint value; } counter;
+layout(set = 0, binding = 2, std430) buffer Arguments { uint words[]; } args;
+void main() {
+    atomicAdd(counter.value, input_data.amount);
+    args.words[0] = input_data.first;
+    args.words[8] = input_data.second;
+}

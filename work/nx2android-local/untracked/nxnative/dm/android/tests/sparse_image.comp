@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 1) in;
+#ifdef STORAGE
+layout(binding = 0, r32ui) uniform readonly uimage2DArray source;
+#else
+layout(binding = 0) uniform usampler2DArray source;
+#endif
+layout(binding = 1, std430) buffer Result { uvec4 result; };
+void main() {
+#ifdef STORAGE
+    result = uvec4(imageLoad(source, ivec3(1, 0, 2)).x, imageSize(source));
+#else
+    result = uvec4(texelFetch(source, ivec3(1, 0, 2), 0).x, textureSize(source, 0));
+#endif
+}

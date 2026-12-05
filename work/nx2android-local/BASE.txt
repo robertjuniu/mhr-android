@@ -1,0 +1,2 @@
+remote https://github.com/shirai91/nx2android.git
+commit 68b5968be9fb72708c6fa0f5f3ffcd2c071b8029
