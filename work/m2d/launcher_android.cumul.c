@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/wait.h>
 #include <zlib.h>
 #include "zstd.h"
 #include "romfs_vmap.h"
@@ -161,4 +164,99 @@ JNIEXPORT jint JNICALL Java_org_nx2a_rise_LauncherActivity_nativeVmapLoad(JNIEnv
 JNIEXPORT jlong JNICALL Java_org_nx2a_rise_LauncherActivity_nativeVmapTotalBytes(JNIEnv *E, jclass c) {
     (void)E; (void)c;
     return (jlong)dm_vmap_total_bytes();
+}
+
+static void free_cstr_arr(char **a, jsize n) {
+    if (!a) return;
+    for (jsize i = 0; i < n; i++) free(a[i]);
+    free(a);
+}
+static char **jstr_arr_to_c(JNIEnv *E, jobjectArray ja, jsize *out_n) {
+    jsize n = ja ? (*E)->GetArrayLength(E, ja) : 0;
+    *out_n = n;
+    char **a = (char **)calloc((size_t)n + 1, sizeof(char *));
+    if (!a) return NULL;
+    for (jsize i = 0; i < n; i++) {
+        jstring js = (jstring)(*E)->GetObjectArrayElement(E, ja, i);
+        const char *s = js ? (*E)->GetStringUTFChars(E, js, NULL) : NULL;
+        a[i] = strdup(s ? s : "");
+        if (s) (*E)->ReleaseStringUTFChars(E, js, s);
+        if (js) (*E)->DeleteLocalRef(E, js);
+        if (!a[i]) { free_cstr_arr(a, n); return NULL; }
+    }
+    return a;
+}
+// Spawn a child executable keeping only stdin=/dev/null, stdout/stderr pipes, and keepFds[0..nk-1] mapped to FDs 3..(3+nk-1).
+// Avoids Android ART ProcessBuilder's closeDescriptors() which closes all FDs >= 3 even when FD_CLOEXEC is cleared.
+JNIEXPORT jintArray JNICALL Java_org_nx2a_rise_LauncherActivity_nativeSpawnWithFds(JNIEnv *E, jclass c, jobjectArray jargv, jobjectArray jenvp, jintArray jfds) {
+    (void)c;
+    jsize argc = 0, envc = 0;
+    char **argv = jstr_arr_to_c(E, jargv, &argc);
+    if (!argv || argc < 1) { free_cstr_arr(argv, argc); return NULL; }
+    char **envp = jstr_arr_to_c(E, jenvp, &envc);
+    if (!envp) { free_cstr_arr(argv, argc); return NULL; }
+
+    int kfds[64]; int nk = 0;
+    if (jfds) {
+        jsize n = (*E)->GetArrayLength(E, jfds);
+        if (n > 64) n = 64;
+        if (n > 0) {
+            jint *el = (*E)->GetIntArrayElements(E, jfds, NULL);
+            if (!el) { free_cstr_arr(argv, argc); free_cstr_arr(envp, envc); return NULL; }
+            for (jsize i = 0; i < n; i++) kfds[i] = (int)el[i];
+            nk = (int)n;
+            (*E)->ReleaseIntArrayElements(E, jfds, el, JNI_ABORT);
+        }
+    }
+
+    int outp[2] = {-1, -1}, errp[2] = {-1, -1}, devnull = -1;
+    if (pipe2(outp, O_CLOEXEC) != 0 || pipe2(errp, O_CLOEXEC) != 0 || (devnull = open("/dev/null", O_RDONLY | O_CLOEXEC)) < 0) {
+        if (outp[0] >= 0) close(outp[0]); if (outp[1] >= 0) close(outp[1]);
+        if (errp[0] >= 0) close(errp[0]); if (errp[1] >= 0) close(errp[1]);
+        if (devnull >= 0) close(devnull);
+        free_cstr_arr(argv, argc); free_cstr_arr(envp, envc);
+        return NULL;
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        // Child: async-signal-safe syscalls only. Relocate any FD < (3 + nk) before dup2 so nothing is clobbered.
+        int min_tmp = 3 + nk;
+        if (devnull < min_tmp) { devnull = fcntl(devnull, F_DUPFD_CLOEXEC, min_tmp); if (devnull < 0) _exit(126); }
+        if (outp[1] < min_tmp) { outp[1] = fcntl(outp[1], F_DUPFD_CLOEXEC, min_tmp); if (outp[1] < 0) _exit(126); }
+        if (errp[1] < min_tmp) { errp[1] = fcntl(errp[1], F_DUPFD_CLOEXEC, min_tmp); if (errp[1] < 0) _exit(126); }
+        for (int i = 0; i < nk; i++) {
+            if (kfds[i] < min_tmp) { kfds[i] = fcntl(kfds[i], F_DUPFD_CLOEXEC, min_tmp); if (kfds[i] < 0) _exit(126); }
+        }
+        if (dup2(devnull, 0) < 0 || dup2(outp[1], 1) < 0 || dup2(errp[1], 2) < 0) _exit(126);
+        fcntl(0, F_SETFD, 0); fcntl(1, F_SETFD, 0); fcntl(2, F_SETFD, 0);
+        for (int i = 0; i < nk; i++) {
+            if (dup2(kfds[i], 3 + i) < 0) _exit(126);
+            fcntl(3 + i, F_SETFD, 0);
+        }
+        execve(argv[0], argv, envp);
+        _exit(127);
+    }
+
+    close(devnull); close(outp[1]); close(errp[1]);
+    free_cstr_arr(argv, argc); free_cstr_arr(envp, envc);
+    if (pid < 0) {
+        close(outp[0]); close(errp[0]);
+        return NULL;
+    }
+    jintArray res = (*E)->NewIntArray(E, 3);
+    if (!res) { close(outp[0]); close(errp[0]); return NULL; }
+    jint vals[3] = { (jint)pid, (jint)outp[0], (jint)errp[0] };
+    (*E)->SetIntArrayRegion(E, res, 0, 3, vals);
+    return res;
+}
+JNIEXPORT jint JNICALL Java_org_nx2a_rise_LauncherActivity_nativeWaitPid(JNIEnv *E, jclass c, jint pid) {
+    (void)E; (void)c;
+    if (pid <= 0) return -1;
+    int st = 0; pid_t r;
+    do { r = waitpid((pid_t)pid, &st, 0); } while (r < 0 && errno == EINTR);
+    if (r < 0) return -1;
+    if (WIFEXITED(st)) return (jint)WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return (jint)(128 + WTERMSIG(st));
+    return -1;
 }

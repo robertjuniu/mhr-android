@@ -23,7 +23,9 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -58,6 +60,7 @@ public final class ConvertService extends Service {
 
     private volatile boolean pauseRequested, cancelRequested;
     private volatile Process activeProc;
+    private volatile int activePid;
     private Thread worker;
     private PowerManager.WakeLock wakeLock;
     private long lastNotifMs, lastSaveMs;
@@ -88,19 +91,30 @@ public final class ConvertService extends Service {
         ensureChannels();
     }
 
+    private void killActiveProc() {
+        Process p = activeProc;
+        if (p != null) p.destroy();
+        int pid = activePid;
+        if (pid > 0) android.os.Process.sendSignal(pid, 15);
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String act = intent != null ? intent.getAction() : ACTION_RESUME;
         if (ACTION_PAUSE.equals(act)) {
             pauseRequested = true;
-            Process p = activeProc; if (p != null) p.destroy();
+            killActiveProc();
             return START_NOT_STICKY;
         }
         if (ACTION_CANCEL.equals(act)) {
             cancelRequested = true;
-            Process p = activeProc; if (p != null) p.destroy();
+            killActiveProc();
             return START_NOT_STICKY;
         }
-        if (sRunning) return START_NOT_STICKY;
+        if (sRunning) {
+            ConvertState cur = sLatest != null ? sLatest : new ConvertState();
+            enterForeground(buildProgressNotif(cur));
+            return START_NOT_STICKY;
+        }
 
         File ext = getExternalFilesDir(null);
         ConvertState st;
@@ -112,11 +126,18 @@ public final class ConvertService extends Service {
             if (uris != null) st.uris.addAll(uris);
             st.detail = Tr.s("Iniciando preparação...", "Starting setup...");
             st.save(ext);
-        } else { // ACTION_RESUME
+        } else { // ACTION_RESUME (also handles retry after ERROR)
             st = ConvertState.load(ext);
-            if (!st.isInProgress()) { stopSelf(); return START_NOT_STICKY; }
+            boolean canResume = st.isInProgress() || (ConvertState.ERROR.equals(st.status) && !st.uris.isEmpty());
+            if (!canResume) {
+                enterForeground(buildProgressNotif(st));
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             st.status = ConvertState.RUNNING;
             st.error = "";
+            st.detail = Tr.s("Retomando preparação...", "Resuming setup...");
             st.save(ext);
         }
 
@@ -161,6 +182,7 @@ public final class ConvertService extends Service {
             postFinalNotif(Tr.s("Conversão interrompida", "Conversion failed"), st.error);
         } finally {
             activeProc = null;
+            activePid = 0;
             sRunning = false;
             if (wakeLock != null && wakeLock.isHeld()) { try { wakeLock.release(); } catch (Exception ignored) { } }
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -189,14 +211,13 @@ public final class ConvertService extends Service {
             List<ParcelFileDescriptor> pfds = new ArrayList<>();
             List<String> fdPaths = new ArrayList<>();
             try {
-                for (String uStr : st.uris) {
-                    ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(Uri.parse(uStr), "r");
+                int[] keepFds = new int[st.uris.size()];
+                for (int k = 0; k < st.uris.size(); k++) {
+                    ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(Uri.parse(st.uris.get(k)), "r");
                     if (pfd == null) throw new IOException(Tr.s("Sem acesso ao arquivo XCI/NSP. Selecione novamente.", "Lost access to XCI/NSP file. Pick it again."));
                     pfds.add(pfd);
-                    int fd = pfd.getFd();
-                    if (LauncherActivity.nativeClearCloexec(fd) != 0)
-                        throw new IOException("clear FD_CLOEXEC failed for fd " + fd);
-                    fdPaths.add("/proc/self/fd/" + fd);
+                    keepFds[k] = pfd.getFd();
+                    fdPaths.add("/proc/self/fd/" + (3 + k));
                 }
                 List<String> cmd = new ArrayList<>();
                 cmd.add(new File(libDir, "libnxconv_host.so").getPath());
@@ -211,9 +232,12 @@ public final class ConvertService extends Service {
                 cmd.add("--");
                 cmd.addAll(fdPaths);
 
-                int rc = runSubprocess(cmd, libDir, null, st, ext, 1);
+                int rc = runSubprocess(cmd, libDir, null, keepFds, st, ext, 1);
                 if (handleStop(st, ext)) return;
-                if (rc != 0) throw new IOException(Tr.s("Falha na preparação (código " + rc + "). Verifique prod.keys e XCI/NSP.", "Setup failed (code " + rc + "). Check prod.keys and XCI/NSP."));
+                if (rc != 0) {
+                    String extra = (st.error != null && !st.error.isEmpty()) ? (" " + st.error) : "";
+                    throw new IOException(Tr.s("Falha na preparação (código " + rc + "). Verifique prod.keys e XCI/NSP.", "Setup failed (code " + rc + "). Check prod.keys and XCI/NSP.") + extra);
+                }
                 st.extractDone = true;
                 st.romfsReady = true;
                 st.stagePm = 1000;
@@ -244,9 +268,12 @@ public final class ConvertService extends Service {
             cmd.add(new File(ext, "mods").getPath());
             cmd.add("--resume");
 
-            int rc = runSubprocess(cmd, libDir, new File(convRoot, "py").getPath(), st, ext, 2);
+            int rc = runSubprocess(cmd, libDir, new File(convRoot, "py").getPath(), null, st, ext, 2);
             if (handleStop(st, ext)) return;
-            if (rc != 0) throw new IOException(Tr.s("Falha ao preparar módulos nativos (código " + rc + ").", "Failed preparing native modules (code " + rc + ")."));
+            if (rc != 0) {
+                String extra = (st.error != null && !st.error.isEmpty()) ? (" " + st.error) : "";
+                throw new IOException(Tr.s("Falha ao preparar módulos nativos (código " + rc + ").", "Failed preparing native modules (code " + rc + ").") + extra);
+            }
             st.patchDone = true;
             st.stagePm = 1000;
             st.overallPm = ConvertState.computeOverall(2, 1000);
@@ -270,16 +297,16 @@ public final class ConvertService extends Service {
                 cmd.add(new File(libDir, "libnxconv_host.so").getPath());
                 cmd.add(new File(convRoot, "dotnet/nxconv.dll").getPath());
                 cmd.add("shaders");
+                int[] keepFds = null;
                 if (useVmap) {
                     List<String> fdPaths = new ArrayList<>();
-                    for (String uStr : st.uris) {
-                        ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(Uri.parse(uStr), "r");
+                    keepFds = new int[st.uris.size()];
+                    for (int k = 0; k < st.uris.size(); k++) {
+                        ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(Uri.parse(st.uris.get(k)), "r");
                         if (pfd == null) throw new IOException(Tr.s("Sem acesso ao arquivo XCI/NSP. Selecione novamente.", "Lost access to XCI/NSP file. Pick it again."));
                         pfds.add(pfd);
-                        int fd = pfd.getFd();
-                        if (LauncherActivity.nativeClearCloexec(fd) != 0)
-                            throw new IOException("clear FD_CLOEXEC failed for fd " + fd);
-                        fdPaths.add("/proc/self/fd/" + fd);
+                        keepFds[k] = pfd.getFd();
+                        fdPaths.add("/proc/self/fd/" + (3 + k));
                     }
                     cmd.add("--vmap");
                     cmd.add(vmapFile.getPath());
@@ -298,9 +325,12 @@ public final class ConvertService extends Service {
                     cmd.add("--resume");
                 }
 
-                int rc = runSubprocess(cmd, libDir, null, st, ext, 3);
+                int rc = runSubprocess(cmd, libDir, null, keepFds, st, ext, 3);
                 if (handleStop(st, ext)) return;
-                if (rc != 0) throw new IOException(Tr.s("Falha na conversão de shaders (código " + rc + ").", "Shader conversion failed (code " + rc + ")."));
+                if (rc != 0) {
+                    String extra = (st.error != null && !st.error.isEmpty()) ? (" " + st.error) : "";
+                    throw new IOException(Tr.s("Falha na conversão de shaders (código " + rc + ").", "Shader conversion failed (code " + rc + ").") + extra);
+                }
                 st.shadersDone = true;
                 st.stagePm = 1000;
                 st.overallPm = 1000;
@@ -322,20 +352,45 @@ public final class ConvertService extends Service {
                 Tr.s("Conversão concluída. Toque para entrar no jogo.", "Conversion complete. Tap to start playing."));
     }
 
-    private int runSubprocess(List<String> cmd, String libDir, String pyHome, ConvertState st, File ext, int stage) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.redirectErrorStream(false);
-        pb.environment().put("LD_LIBRARY_PATH", libDir);
-        pb.environment().put("NX_NATIVE_LIB_DIR", libDir);
-        pb.environment().put("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1");
-        if (pyHome != null) pb.environment().put("NX_PY_HOME", pyHome);
-        Process p = pb.start();
-        activeProc = p;
+    private int runSubprocess(List<String> cmd, String libDir, String pyHome, int[] keepFds, ConvertState st, File ext, int stage) throws Exception {
+        st.error = "";
+        Process p = null;
+        int nativePid = 0;
+        final InputStream outStream;
+        final InputStream errStream;
+
+        if (keepFds != null && keepFds.length > 0) {
+            Map<String, String> env = new HashMap<>(System.getenv());
+            env.put("LD_LIBRARY_PATH", libDir);
+            env.put("NX_NATIVE_LIB_DIR", libDir);
+            env.put("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1");
+            if (pyHome != null) env.put("NX_PY_HOME", pyHome);
+            String[] envp = new String[env.size()];
+            int ei = 0;
+            for (Map.Entry<String, String> e : env.entrySet()) envp[ei++] = e.getKey() + "=" + e.getValue();
+            int[] spawned = LauncherActivity.nativeSpawnWithFds(cmd.toArray(new String[0]), envp, keepFds);
+            if (spawned == null || spawned.length < 3) throw new IOException("nativeSpawnWithFds failed");
+            nativePid = spawned[0];
+            activePid = nativePid;
+            outStream = new ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.adoptFd(spawned[1]));
+            errStream = new ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.adoptFd(spawned[2]));
+        } else {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(false);
+            pb.environment().put("LD_LIBRARY_PATH", libDir);
+            pb.environment().put("NX_NATIVE_LIB_DIR", libDir);
+            pb.environment().put("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1");
+            if (pyHome != null) pb.environment().put("NX_PY_HOME", pyHome);
+            p = pb.start();
+            activeProc = p;
+            outStream = p.getInputStream();
+            errStream = p.getErrorStream();
+        }
 
         // Drain stderr in background for diagnostics
         final StringBuilder errBuf = new StringBuilder();
         Thread errT = new Thread(() -> {
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8))) {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(errStream, StandardCharsets.UTF_8))) {
                 for (String ln; (ln = r.readLine()) != null;) {
                     Log.w(GameAssets.TAG, "conv[" + stage + "] " + ln);
                     if (ln.contains("[RED]") && errBuf.length() < 400) errBuf.append(ln).append(' ');
@@ -344,9 +399,9 @@ public final class ConvertService extends Service {
         }, "nx2a-conv-err");
         errT.start();
 
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(outStream, StandardCharsets.UTF_8))) {
             for (String ln; (ln = r.readLine()) != null;) {
-                if (pauseRequested || cancelRequested) { p.destroy(); break; }
+                if (pauseRequested || cancelRequested) { killActiveProc(); break; }
                 if (ln.startsWith("PROG\t")) {
                     String[] parts = ln.split("\t", 7);
                     if (parts.length >= 7) {
@@ -372,8 +427,9 @@ public final class ConvertService extends Service {
                 }
             }
         }
-        int rc = p.waitFor();
+        int rc = (p != null) ? p.waitFor() : LauncherActivity.nativeWaitPid(nativePid);
         activeProc = null;
+        activePid = 0;
         try { errT.join(1000); } catch (InterruptedException ignored) { }
         if (rc != 0 && !pauseRequested && !cancelRequested && errBuf.length() > 0) {
             st.error = errBuf.toString().trim();

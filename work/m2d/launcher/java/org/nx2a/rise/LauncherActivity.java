@@ -36,6 +36,8 @@ public final class LauncherActivity extends NativeActivity {
     static native void nativeVolume(int pct);
     static native byte[] nativePakFile(String path);
     static native int nativeClearCloexec(int fd);
+    static native int[] nativeSpawnWithFds(String[] argv, String[] envp, int[] keepFds);
+    static native int nativeWaitPid(int pid);
     static native void nativeSetRomfs(String path);
     static native int nativeVmapLoad(String vmapPath, String keysPath, int[] fds);
     static native long nativeVmapTotalBytes();
